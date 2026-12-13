@@ -20,6 +20,36 @@ plain queue BFS whose cost follows the explored cells instead of the path
 length, and switches back if the frontier widens again. Both phases share
 the same wall-padded grid coordinates, so conversion is a byte-table
 expansion in one direction and a translate+int(..., 2) in the other.
+
+Why hybrid, rather than either phase alone?
+  * Bitset BFS pays O(cells / wordsize) per level even when only one or
+    two cells are live, so a 120x120 snake corridor with a ~14k-step
+    solution would shift a ~15k-bit integer 14k times to move one cell.
+  * Queue BFS pays Python-level work per explored cell, so an open
+    120x120 grid costs ~14k interpreted neighbour checks where the
+    bitset needs only ~238 levels of C-speed shifts.
+Neither dominates on every maze shape, and the shape is not known until
+the frontier has been observed, so the solver starts in the bitset phase,
+samples the frontier width between chunks of levels, and hands off to
+whichever phase is cheaper for the frontier it actually has.
+
+Correctness invariant shared by both phases: ``remaining`` / ``visited``
+always describe exactly the cells that are walls or already reached at
+distance <= ``dist``, and the frontier is exactly the cells first reached
+at distance ``dist``. A handoff therefore only re-encodes that state in
+the other representation; it never re-expands a cell or changes ``dist``,
+so the first time either phase touches E its distance is the exact
+shortest-path length, as in ordinary BFS. The wall border padded around
+the grid is what lets both phases use bare +/-1 and +/-width neighbour
+arithmetic with no edge checks: stepping off the real grid lands on a
+border wall, which is never in ``remaining`` / never unvisited.
+
+Hysteresis matters: after a queue->bitset handoff the solver demands more
+bitset levels before it may switch back (see ``min_steps`` in
+``solve_maze``), and each phase requires a minimum run of levels before
+it may yield. Without that, a frontier hovering near a threshold would
+pay the O(cells) re-encoding cost on every level and be slower than
+either pure strategy.
 """
 
 import os
@@ -58,8 +88,16 @@ def _bitset_phase(frontier, remaining, target_bit, width, dist, min_steps):
     steps = 0
     while True:
         # Inner chunk without bookkeeping checks; width is only sampled
-        # between chunks.
+        # between chunks, because bit_count() on a grid-sized int every
+        # level would cost as much as the level itself. 32 levels is
+        # short enough that a corridor is detected promptly, long enough
+        # that the sampling cost is amortised away on wide frontiers.
         for _ in range(32):
+            # One BFS level: dilate the frontier by one cell in each of
+            # the four directions (the padded border absorbs wrap-around
+            # at row edges), then keep only cells not reached before.
+            # ``remaining`` holds exactly the unreached free cells, so
+            # the AND both excludes walls and prevents re-expansion.
             frontier = (
                 (frontier >> 1)
                 | (frontier << 1)
@@ -67,9 +105,15 @@ def _bitset_phase(frontier, remaining, target_bit, width, dist, min_steps):
                 | (frontier << width)
             ) & remaining
             if not frontier:
+                # No unreached neighbour anywhere: E is walled off.
                 return -1, dist, frontier, remaining
             if frontier & target_bit:
+                # E first appears in this level, so by the BFS invariant
+                # dist + 1 is its exact shortest distance.
                 return dist + 1, dist, frontier, remaining
+            # Retire this level from ``remaining`` before the next
+            # dilation; XOR is safe (and cheaper than AND-NOT) because
+            # the AND above guarantees frontier is a subset of remaining.
             remaining ^= frontier
             dist += 1
             steps += 1
@@ -160,13 +204,22 @@ def solve_maze(rows, cols, grid_rows):
         if answer is not None:
             return answer
         # Bitset -> queue: visited-or-wall is the complement of remaining.
+        # Bit order is the one place the two representations can silently
+        # disagree, so note it explicitly: in the bitset, padded position
+        # p is bit (cells - 1 - p) -- position 0 is the most significant
+        # bit, matching the row-major '0'/'1' string the int was parsed
+        # from. ``visited`` is indexed directly by p, hence the big-endian
+        # byte expansion below and the cells - bit_length() inversion when
+        # extracting frontier positions from set bits.
         blocked = (all_mask ^ remaining).to_bytes((cells + 7) // 8, "big")
+        # to_bytes rounds up to whole bytes; drop the leading pad bits so
+        # visited[p] lines up with padded position p.
         pad = len(blocked) * 8 - cells
         visited = bytearray(b"".join(_BYTE_BITS[b] for b in blocked)[pad:])
         queue = []
         f = frontier
         while f:
-            lsb = f & -f
+            lsb = f & -f  # isolate the lowest set bit
             queue.append(cells - lsb.bit_length())
             f ^= lsb
         answer, dist, queue, head, visited = _queue_phase(
